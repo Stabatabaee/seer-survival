@@ -1,0 +1,21 @@
+# Environments
+.venv/
+__pycache__/
+*.pyc
+
+# Data & outputs (DO NOT TRACK)
+Data/
+Output/
+*.csv
+*.npz
+*.json
+*.pth
+*.pt
+*.ckpt
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+
