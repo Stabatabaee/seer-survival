@@ -1,21 +1,18 @@
-# Environments
+# environments
 .venv/
 __pycache__/
 *.pyc
 
-# Data & outputs (DO NOT TRACK)
-Data/
+# outputs / artifacts (do NOT push)
 Output/
-*.csv
+PaperArtifacts/
 *.npz
-*.json
 *.pth
 *.pt
-*.ckpt
+*.pkl
+*.joblib
+*.csv
 
-# Logs
+# logs
 *.log
-
-# OS
-.DS_Store
 

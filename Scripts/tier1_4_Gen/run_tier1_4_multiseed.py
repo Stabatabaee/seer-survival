@@ -1,153 +1,215 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
-import os, json, argparse, subprocess, sys
-import numpy as np
-import pandas as pd
+import sys
+import json
+import csv
+import argparse
+import subprocess
+from pathlib import Path
+from statistics import mean, pstdev
 
 def parse_args():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--project_root", type=str, default=".")
-    ap.add_argument("--device", type=str, default="cuda", choices=["cuda", "cpu"])
-    ap.add_argument("--ckpt", type=str, required=True)
+    p = argparse.ArgumentParser(
+        description="Run a Tier1.4 single-seed script across multiple seeds and summarize results."
+    )
+    p.add_argument("--project_root", default=".")
+    p.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--seeds", default="0,1,2,3,4")
+    p.add_argument("--base_tag", required=True)
+    p.add_argument("--script", required=True)
 
-    ap.add_argument("--seeds", type=str, default="0,1,2,3,4")
-    ap.add_argument("--base_tag", type=str, required=True)
+    # wrapper defaults (only passed if supported by target script)
+    p.add_argument("--kfold", type=int, default=5)
+    p.add_argument("--k_bins", type=int, default=30)
+    p.add_argument("--mc_samples", type=int, default=20)
 
-    ap.add_argument("--script", type=str,
-                    default="Scripts/tier1_4_Gen/surv_cvae_tier1Cpp_ranklinear_genai_xgbstack.py",
-                    help="Path to Tier1.4 script (frozen recommended).")
+    # common ablation toggles (only passed if supported)
+    p.add_argument("--ablate_no_genai", action="store_true")
+    p.add_argument("--ablate_no_mc", action="store_true")
+    p.add_argument("--ablate_no_zsd", action="store_true")
+    p.add_argument("--ablate_no_meta", action="store_true")
+    p.add_argument("--no_meta_strategy", choices=["meanrank", "bestbase"], default="meanrank")
 
-    ap.add_argument("--kfold", type=int, default=5)
-    ap.add_argument("--k_bins", type=int, default=30)
-    ap.add_argument("--mc_samples", type=int, default=20)
+    p.add_argument("--bootstrap", action="store_true")
+    p.add_argument("--bootstrap_B", type=int, default=200)
 
-    # Ablations
-    ap.add_argument("--ablate_no_genai", action="store_true")
-    ap.add_argument("--ablate_no_mc", action="store_true")
-    ap.add_argument("--ablate_no_zsd", action="store_true")
-    ap.add_argument("--ablate_no_meta", action="store_true")
-    ap.add_argument("--no_meta_strategy", type=str, default="meanrank", choices=["meanrank", "bestbase"])
+    args, unknown = p.parse_known_args()
+    return args, unknown
 
-    # Optional within-run bootstrap (meta vs best base)
-    ap.add_argument("--bootstrap", action="store_true")
-    ap.add_argument("--bootstrap_B", type=int, default=2000)
+def _seed_list(seeds_str: str):
+    out = []
+    for s in seeds_str.split(","):
+        s = s.strip()
+        if s:
+            out.append(int(s))
+    if not out:
+        raise ValueError("No seeds provided")
+    return out
 
-    return ap.parse_args()
+def _safe_read_json(path: str):
+    with open(path, "r") as f:
+        return json.load(f)
 
-def mean_std(vals):
-    x = np.array([v for v in vals if v is not None], dtype=np.float64)
-    if len(x) == 0:
-        return None, None
-    return float(x.mean()), float(x.std(ddof=1)) if len(x) > 1 else 0.0
+def _get_supported_flags(script_path: str):
+    """
+    Ask the target script for --help and parse which flags it supports.
+    Cheap + robust vs hardcoding.
+    """
+    try:
+        r = subprocess.run(
+            [sys.executable, script_path, "--help"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        help_txt = r.stdout + "\n" + r.stderr
+    except Exception as e:
+        print(f"[driver] WARNING: could not query --help for {script_path}: {e}")
+        return set()
+
+    supported = set()
+    for line in help_txt.splitlines():
+        line = line.strip()
+        if line.startswith("--"):
+            # grab first token like --kfold
+            tok = line.split()[0]
+            if tok.startswith("--"):
+                supported.add(tok)
+        # argparse often prints like: [--kfold KFOLD]
+        if "--" in line:
+            parts = line.replace("[", " ").replace("]", " ").split()
+            for p in parts:
+                if p.startswith("--"):
+                    supported.add(p)
+    return supported
+
+def _maybe_add(cmd, supported, flag, value=None):
+    if not supported or flag in supported:
+        # if supported set is empty, fall back to always passing (best effort)
+        if value is None:
+            cmd.append(flag)
+        else:
+            cmd += [flag, str(value)]
+    return cmd
 
 def main():
-    args = parse_args()
-    seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip() != ""]
-    out_dir = os.path.join(args.project_root, "Output")
-    os.makedirs(out_dir, exist_ok=True)
+    args, unknown = parse_args()
+    seeds = _seed_list(args.seeds)
+
+    project_root = Path(args.project_root)
+    script_path = str(Path(args.script))
+    ckpt_path = str(Path(args.ckpt))
+
+    out_dir = project_root / "Output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    supported = _get_supported_flags(script_path)
+    if supported:
+        print(f"[driver] Detected {len(supported)} supported flags from target script (--help).")
 
     rows = []
-    run_refs = []
+    for seed in seeds:
+        run_tag = f"{args.base_tag}_seed{seed}"
 
-    for s in seeds:
-        tag = f"{args.base_tag}_seed{s}"
-        cmd = [
-            sys.executable, args.script,
-            "--device", args.device,
-            "--project_root", args.project_root,
-            "--ckpt", args.ckpt,
-            "--kfold", str(args.kfold),
-            "--k_bins", str(args.k_bins),
-            "--mc_samples", str(args.mc_samples),
-            "--seed", str(s),
-            "--save_tag", tag,
-        ]
+        cmd = [sys.executable, script_path]
 
-        if args.ablate_no_genai: cmd.append("--ablate_no_genai")
-        if args.ablate_no_mc: cmd.append("--ablate_no_mc")
-        if args.ablate_no_zsd: cmd.append("--ablate_no_zsd")
+        # core args: only pass if supported
+        cmd = _maybe_add(cmd, supported, "--device", args.device)
+        cmd = _maybe_add(cmd, supported, "--project_root", str(project_root))
+        cmd = _maybe_add(cmd, supported, "--ckpt", ckpt_path)
+        cmd = _maybe_add(cmd, supported, "--kfold", args.kfold)
+        cmd = _maybe_add(cmd, supported, "--k_bins", args.k_bins)          # <-- now conditional
+        cmd = _maybe_add(cmd, supported, "--mc_samples", args.mc_samples)
+        cmd = _maybe_add(cmd, supported, "--seed", seed)
+        cmd = _maybe_add(cmd, supported, "--save_tag", run_tag)
+
+        # ablation toggles (conditional)
+        if args.ablate_no_genai:
+            cmd = _maybe_add(cmd, supported, "--ablate_no_genai")
+        if args.ablate_no_mc:
+            cmd = _maybe_add(cmd, supported, "--ablate_no_mc")
+        if args.ablate_no_zsd:
+            cmd = _maybe_add(cmd, supported, "--ablate_no_zsd")
         if args.ablate_no_meta:
-            cmd.append("--ablate_no_meta")
-            cmd += ["--no_meta_strategy", args.no_meta_strategy]
+            cmd = _maybe_add(cmd, supported, "--ablate_no_meta")
+            cmd = _maybe_add(cmd, supported, "--no_meta_strategy", args.no_meta_strategy)
 
         if args.bootstrap:
-            cmd.append("--bootstrap")
-            cmd += ["--bootstrap_B", str(args.bootstrap_B)]
+            cmd = _maybe_add(cmd, supported, "--bootstrap")
+            cmd = _maybe_add(cmd, supported, "--bootstrap_B", args.bootstrap_B)
 
-        print("\n[driver] Running:", " ".join(cmd))
+        # forward any extra args untouched (pv_tau_months, te params, etc.)
+        cmd += unknown
+
+        print(f"[driver] Running: {' '.join(cmd)}")
         subprocess.run(cmd, check=True)
 
-        met_path = os.path.join(out_dir, f"tier1_4_xgbstack_metrics_{tag}.json")
-        oof_path = os.path.join(out_dir, f"tier1_4_xgbstack_oof_{tag}.npz")
-        if not os.path.exists(met_path):
-            raise RuntimeError(f"Missing metrics file: {met_path}")
+        metrics_path = out_dir / f"tier1_4_xgbstack_metrics_{run_tag}.json"
+        if not metrics_path.exists():
+            raise FileNotFoundError(f"Expected metrics not found: {metrics_path}")
 
-        with open(met_path, "r") as f:
-            m = json.load(f)
+        m = _safe_read_json(str(metrics_path))
+        test_ci = m.get("test_cindex", m.get("test_c_index", None))
+        oof_ci = m.get("oof_meta_cindex", m.get("oof_cindex", m.get("oof_c_index", None)))
+        genai_mode = m.get("genai_mode", None)
 
-        boot = m.get("bootstrap", None) or {}
-        modes = m.get("modes", None) or {}
+        if test_ci is None:
+            raise KeyError(f"Could not find test c-index in {metrics_path}. Keys={list(m.keys())}")
+        if oof_ci is None:
+            oof_ci = float("nan")
 
         rows.append({
-            "seed": s,
-            "tag": m.get("tag"),
-            "test_cindex": m.get("test_cindex"),
-            "oof_meta_cindex": m.get("oof_meta_cindex"),
-            "genai_mode": modes.get("genai_mode"),
-            "ablate_no_genai": modes.get("ablate_no_genai"),
-            "ablate_no_mc": modes.get("ablate_no_mc"),
-            "ablate_no_zsd": modes.get("ablate_no_zsd"),
-            "ablate_no_meta": modes.get("ablate_no_meta"),
-            "no_meta_strategy": modes.get("no_meta_strategy"),
-            "bootstrap_mean_delta": boot.get("mean_delta"),
-            "bootstrap_ci95_lo": (boot.get("ci95", [None, None])[0] if "ci95" in boot else None),
-            "bootstrap_ci95_hi": (boot.get("ci95", [None, None])[1] if "ci95" in boot else None),
-            "bootstrap_p": boot.get("p_two_sided"),
-            "metrics_path": met_path,
-            "oof_path": oof_path if os.path.exists(oof_path) else None,
+            "seed": seed,
+            "run_tag": run_tag,
+            "test_cindex": float(test_ci),
+            "oof_cindex": float(oof_ci),
+            "genai_mode": genai_mode,
+            "metrics_path": str(metrics_path),
         })
 
-        run_refs.append({"seed": s, "tag": tag, "metrics": met_path, "oof": oof_path})
+    summary_csv = out_dir / f"summary_multiseed_{args.base_tag}.csv"
+    summary_json = out_dir / f"summary_multiseed_{args.base_tag}.json"
 
-    df = pd.DataFrame(rows).sort_values("seed")
-    csv_path = os.path.join(out_dir, f"summary_multiseed_{args.base_tag}.csv")
-    df.to_csv(csv_path, index=False)
+    with open(summary_csv, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["seed", "run_tag", "test_cindex", "oof_cindex", "genai_mode", "metrics_path"])
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
 
-    test_mean, test_std = mean_std(df["test_cindex"].tolist())
-    oof_mean, oof_std = mean_std(df["oof_meta_cindex"].tolist())
+    test_vals = [r["test_cindex"] for r in rows]
+    oof_vals = [r["oof_cindex"] for r in rows if r["oof_cindex"] == r["oof_cindex"]]
 
-    summary = {
+    agg = {
         "base_tag": args.base_tag,
-        "seeds": seeds,
-        "n_runs": len(seeds),
-        "modes": {
-            "ablate_no_genai": bool(args.ablate_no_genai),
-            "ablate_no_mc": bool(args.ablate_no_mc),
-            "ablate_no_zsd": bool(args.ablate_no_zsd),
-            "ablate_no_meta": bool(args.ablate_no_meta),
-            "no_meta_strategy": args.no_meta_strategy if args.ablate_no_meta else None,
+        "n_seeds": len(rows),
+        "test_cindex": {
+            "mean": float(mean(test_vals)),
+            "std": float(pstdev(test_vals)) if len(test_vals) > 1 else 0.0,
+            "values": test_vals,
         },
-        "aggregate": {
-            "test_cindex_mean": test_mean,
-            "test_cindex_std": test_std,
-            "oof_meta_cindex_mean": oof_mean,
-            "oof_meta_cindex_std": oof_std,
+        "oof_cindex": {
+            "mean": float(mean(oof_vals)) if oof_vals else None,
+            "std": float(pstdev(oof_vals)) if len(oof_vals) > 1 else (0.0 if oof_vals else None),
+            "values": oof_vals,
         },
-        "runs": run_refs,
-        "csv": csv_path,
+        "rows": rows,
+        "script": script_path,
+        "ckpt": ckpt_path,
+        "unknown_forwarded_args": unknown,
+        "detected_supported_flags_count": len(supported),
     }
 
-    json_path = os.path.join(out_dir, f"summary_multiseed_{args.base_tag}.json")
-    with open(json_path, "w") as f:
-        json.dump(summary, f, indent=2)
+    with open(summary_json, "w") as f:
+        json.dump(agg, f, indent=2)
 
     print("\n[driver] Wrote:")
-    print(" -", csv_path)
-    print(" -", json_path)
-    print("\n[driver] Aggregate:")
-    print(" test C-index mean±std =", test_mean, "±", test_std)
-    print("  oof C-index mean±std =", oof_mean, "±", oof_std)
+    print(f" - {summary_csv}")
+    print(f" - {summary_json}\n")
+
+    print("[driver] Aggregate:")
+    print(f" test C-index mean±std = {agg['test_cindex']['mean']} ± {agg['test_cindex']['std']}")
+    if agg["oof_cindex"]["mean"] is not None:
+        print(f"  oof C-index mean±std = {agg['oof_cindex']['mean']} ± {agg['oof_cindex']['std']}")
 
 if __name__ == "__main__":
     main()
